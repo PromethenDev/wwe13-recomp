@@ -37,6 +37,7 @@ bool Wwe13TryNextBackend();  // native/wwe13_backend_chain.cpp
 void InstallWwe13CrashReporter();  // crash_report.cpp
 namespace rex::ui { class Window; }
 void Wwe13KeyboardTypingInit(rex::ui::Window* window);  // text_entry_keyboard.cpp
+void Wwe13PauseMenuMouseInit(rex::ui::Window* window);
 
 class Wwe13App : public rex::ReXApp {
  public:
@@ -61,6 +62,7 @@ class Wwe13App : public rex::ReXApp {
   void OnPreLaunchModule() override {
     if (auto* w = window()) w->SetTitle("WWE '13");
     Wwe13KeyboardTypingInit(window());
+    Wwe13PauseMenuMouseInit(window());
 #if defined(SVR_NATIVE_RENDERER)
     StartNativeRenderer();
 #endif
