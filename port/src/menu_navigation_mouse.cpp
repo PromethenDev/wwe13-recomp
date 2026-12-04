@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -30,6 +31,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto kVisibleFor = std::chrono::milliseconds(125);
 constexpr auto kTargetTimeout = std::chrono::milliseconds(1500);
+constexpr size_t kMaxShortButtons = 32;
 constexpr uint16_t kUp = 0x0001, kDown = 0x0002;
 constexpr uint16_t kStart = 0x0010, kConfirm = 0x1000, kBack = 0x2000;
 constexpr uint32_t kMainMenuVtable = 0x8203c39c;
@@ -42,11 +44,20 @@ struct Pointer {
   MenuMouseAction action;
 };
 
+struct PointerContext {
+  uint32_t owner;
+  uint32_t page;
+  uint32_t player;
+  bool operator==(const PointerContext&) const = default;
+};
+
 struct PointerState {
-  uint32_t owner = 0;
+  PointerContext context{};
   uint64_t generation = 0;
+  uint64_t context_generation = 0;
   Clock::time_point seen{};
   std::optional<Pointer> pending;
+  std::deque<uint16_t> buttons;
 };
 
 std::mutex g_pointer_mutex;
@@ -54,17 +65,41 @@ PointerState g_pointer;
 
 struct PointerUpdate {
   uint64_t generation;
+  uint64_t context_generation;
   std::optional<Pointer> event;
+  bool short_button_pending;
 };
 
-PointerUpdate ReadPointer(uint32_t owner) {
+PointerUpdate ReadPointer(PointerContext context) {
   std::lock_guard lock(g_pointer_mutex);
   const auto now = Clock::now();
-  if (owner != g_pointer.owner) ++g_pointer.generation;
-  if (owner != g_pointer.owner || now - g_pointer.seen > kVisibleFor) g_pointer.pending.reset();
-  g_pointer.owner = owner;
+  const bool expired = now - g_pointer.seen > kVisibleFor;
+  if (context.owner != g_pointer.context.owner || expired) ++g_pointer.generation;
+  if (expired) g_pointer.pending.reset();
+  if (g_pointer.context != context) {
+    ++g_pointer.context_generation;
+    g_pointer.pending.reset();
+    g_pointer.buttons.clear();
+  }
+  g_pointer.context = context;
   g_pointer.seen = now;
-  return {g_pointer.generation, std::exchange(g_pointer.pending, std::nullopt)};
+  if (!g_pointer.buttons.empty()) {
+    // Keep the button at the head of the queue until the input path is idle.
+    if (Wwe13TryMenuMouseButton(g_pointer.buttons.front())) g_pointer.buttons.pop_front();
+    return {g_pointer.generation, g_pointer.context_generation, std::nullopt, true};
+  }
+  return {g_pointer.generation, g_pointer.context_generation,
+          std::exchange(g_pointer.pending, std::nullopt), false};
+}
+
+void InvalidatePointer(uint32_t owner) {
+  std::lock_guard lock(g_pointer_mutex);
+  if (owner && owner != g_pointer.context.owner) return;
+  g_pointer.context = {};
+  g_pointer.pending.reset();
+  g_pointer.buttons.clear();
+  ++g_pointer.generation;
+  ++g_pointer.context_generation;
 }
 
 uint32_t Load(const uint8_t* base, uint32_t address) {
@@ -256,17 +291,20 @@ std::optional<uint32_t> UpdateMainMenu(uint8_t* base, uint32_t menu, uint32_t mo
   static uint64_t last_generation = 0;
   static std::optional<MenuTarget> target;
   const auto active = ReadColumn(base, menu, mode, false);
-  if (!active.visible || CurrentDialog(base).object) return std::nullopt;
+  if (!active.visible || CurrentDialog(base).object) {
+    InvalidatePointer(menu);
+    return std::nullopt;
+  }
   const auto preview = ReadColumn(base, menu, mode, true);
-  const auto [generation, event] = ReadPointer(menu);
-  if (generation != std::exchange(last_generation, generation)) target.reset();
+  const auto pointer = ReadPointer({menu, active.catalog, mode});
+  if (pointer.generation != std::exchange(last_generation, pointer.generation)) target.reset();
 
+  if (pointer.short_button_pending) {
+    target.reset();
+    return std::nullopt;
+  }
+  const auto& event = pointer.event;
   if (event) {
-    if (const uint16_t button = ShortAction(event->action)) {
-      target.reset();
-      Wwe13TryMenuMouseButton(button);
-      return std::nullopt;
-    }
     if (!target || !target->choose || event->action == MenuMouseAction::kConfirm)
       target = HitMenuRow(base, active, preview, *event);
   }
@@ -355,11 +393,8 @@ bool MoveRosterCursor(PPCContext& ctx, uint8_t* base, uint32_t roster, uint32_t 
 }
 
 void UpdateRoster(PPCContext& ctx, uint8_t* base, uint32_t roster, uint32_t grid) {
-  static uint64_t last_generation = 0;
+  static uint64_t last_context_generation = 0;
   static std::optional<RosterTarget> target;
-  const auto [generation, event] = ReadPointer(roster);
-  if (generation != std::exchange(last_generation, generation)) target.reset();
-
   uint32_t cursor = 0, unclaimed = 0;
   for (uint32_t i = 0; i < 6; ++i) {
     const uint32_t object = Load(base, roster + 0x2c + i * 4);
@@ -374,12 +409,16 @@ void UpdateRoster(PPCContext& ctx, uint8_t* base, uint32_t roster, uint32_t grid
     if (i == 0 && phase == 0) unclaimed = object;
   }
 
+  // Record input against the page and cursor object visible when it arrives.
+  // The unclaimed first player retains its cursor object when it joins.
+  const auto pointer = ReadPointer({roster, Load(base, grid + 0x58), cursor ? cursor : unclaimed});
+  if (pointer.context_generation != std::exchange(last_context_generation, pointer.context_generation) ||
+      pointer.short_button_pending) {
+    target.reset();
+  }
+  if (pointer.short_button_pending) return;
+  const auto& event = pointer.event;
   if (event) {
-    if (const uint16_t button = ShortAction(event->action)) {
-      target.reset();
-      Wwe13TryMenuMouseButton(button);
-      return;
-    }
     if (!target || !target->choose || event->action == MenuMouseAction::kConfirm) {
       target.reset();
       if (const auto cell = HitPortrait(*event); cell && CellOccupied(base, grid, *cell)) {
@@ -454,7 +493,12 @@ bool Wwe13RecordDialogPointer(double x, double y, MenuMouseAction action) {
 
 bool Wwe13RecordMenuPointer(double x, double y, MenuMouseAction action) {
   std::lock_guard lock(g_pointer_mutex);
-  if (!g_pointer.owner || Clock::now() - g_pointer.seen > kVisibleFor) return false;
+  if (!g_pointer.context.owner || Clock::now() - g_pointer.seen > kVisibleFor) return false;
+  if (const uint16_t button = ShortAction(action)) {
+    g_pointer.pending.reset();
+    if (g_pointer.buttons.size() < kMaxShortButtons) g_pointer.buttons.push_back(button);
+    return true;
+  }
   if (action != MenuMouseAction::kHover || !g_pointer.pending ||
       g_pointer.pending->action == MenuMouseAction::kHover) {
     g_pointer.pending = Pointer{x, y, action};
@@ -462,15 +506,20 @@ bool Wwe13RecordMenuPointer(double x, double y, MenuMouseAction action) {
   return true;
 }
 
-void Wwe13ClearMenuPointer() {
+void Wwe13CancelMenuTarget() {
   {
     std::lock_guard lock(g_dialog_mutex);
     g_dialog_selection.reset();
   }
   std::lock_guard lock(g_pointer_mutex);
-  g_pointer.owner = 0;
   g_pointer.pending.reset();
   ++g_pointer.generation;
+  ++g_pointer.context_generation;
+}
+
+void Wwe13ClearMenuPointer() {
+  Wwe13CancelMenuTarget();
+  InvalidatePointer(0);
 }
 
 extern "C" REX_FUNC(sub_82784590) {
@@ -494,6 +543,8 @@ extern "C" REX_FUNC(sub_82784590) {
         g_menu_move = previous;
         return;
       }
+    } else {
+      InvalidatePointer(menu);
     }
   }
   __imp__sub_82784590(ctx, base);
@@ -516,9 +567,13 @@ extern "C" REX_FUNC(sub_8276DC40) {
       Load(base, roster + 0xddb0) == 3 && Load(base, roster + 0xbd30) == 0 &&
       !CurrentDialog(base).object) {
     const uint32_t grid = Load(base, roster + 0xddc4);
-    if (ObjectAddress(grid) && Load(base, grid + 0x4c) == 2)
+    if (ObjectAddress(grid) && Load(base, grid + 0x4c) == 2) {
       UpdateRoster(ctx, base, roster, grid);
+      __imp__sub_8276DC40(ctx, base);
+      return;
+    }
   }
+  InvalidatePointer(roster);
   __imp__sub_8276DC40(ctx, base);
 }
 

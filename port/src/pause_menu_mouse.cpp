@@ -117,7 +117,7 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
                                window->GetActualPhysicalHeight(), now};
     if (const auto point = ToCanvas(pointer)) {
       if (action == Action::kConfirm && Wwe13ClickControllerPrompt(point->x, point->y)) {
-        Wwe13ClearMenuPointer();
+        Wwe13CancelMenuTarget();
         event.set_handled(true);
         return;
       }
