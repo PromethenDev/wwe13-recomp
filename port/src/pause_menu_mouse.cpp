@@ -1,6 +1,7 @@
 #include "generated/default/wwe13_init.h"
 
 #include "controller_prompt_mouse.h"
+#include "menu_navigation_mouse.h"
 
 #include <algorithm>
 #include <chrono>
@@ -20,7 +21,7 @@ REXCVAR_DECLARE(bool, present_letterbox);
 #endif
 
 REXCVAR_DEFINE_BOOL(wwe13_pause_menu_mouse, false, "WWE13",
-                    "Experimental mouse navigation for pause menus and visible controller prompts");
+                    "Experimental mouse navigation for menus, the wrestler roster, and controller prompts");
 
 REX_EXTERN(__imp__sub_8232C318);  // Draw the pause menu.
 REX_EXTERN(sub_8232B7D0);         // Select a row and update its highlight.
@@ -47,7 +48,7 @@ constexpr uint32_t kLabelOffset = 16;
 constexpr uint32_t kReturnToGame = 2485;
 constexpr uint32_t kMaxRows = 8;
 
-enum class Action { kHover, kConfirm, kBack };
+using Action = MenuMouseAction;
 
 struct PointerEvent {
   Action action;
@@ -74,6 +75,11 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
     using Button = rex::ui::MouseEvent::Button;
     if (event.button() == Button::kLeft) Record(event, Action::kConfirm);
     if (event.button() == Button::kRight) Record(event, Action::kBack);
+    if (event.button() == Button::kMiddle) Record(event, Action::kStart);
+  }
+
+  void OnMouseWheel(rex::ui::MouseEvent& event) override {
+    if (event.scroll_y()) Record(event, event.scroll_y() > 0 ? Action::kUp : Action::kDown);
   }
 
   void OnLostFocus(rex::ui::UISetupEvent&) override { Clear(); }
@@ -94,6 +100,7 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
  private:
   void Clear() {
     Wwe13ClearControllerPromptClick();
+    Wwe13ClearMenuPointer();
     std::lock_guard lock(mutex_);
     menu_ = 0;
     pending_.reset();
@@ -108,13 +115,19 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
     const auto now = Clock::now();
     const PointerEvent pointer{action, event.x(), event.y(), window->GetActualPhysicalWidth(),
                                window->GetActualPhysicalHeight(), now};
-    if (action == Action::kConfirm) {
-      const auto point = ToCanvas(pointer);
-      if (point && Wwe13ClickControllerPrompt(point->x, point->y)) {
+    if (const auto point = ToCanvas(pointer)) {
+      if (action == Action::kConfirm && Wwe13ClickControllerPrompt(point->x, point->y)) {
+        Wwe13ClearMenuPointer();
         event.set_handled(true);
         return;
       }
+      if (Wwe13RecordDialogPointer(point->x, point->y, action) ||
+          Wwe13RecordMenuPointer(point->x, point->y, action)) {
+        if (action != Action::kHover) event.set_handled(true);
+        return;
+      }
     }
+    if (action != Action::kHover && action != Action::kConfirm && action != Action::kBack) return;
 
     std::lock_guard lock(mutex_);
     const auto position = std::pair{event.x(), event.y()};

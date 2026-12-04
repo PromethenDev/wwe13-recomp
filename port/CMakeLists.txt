@@ -21,6 +21,7 @@ set(WWE13_GAME_SOURCES
     src/text_entry_keyboard.cpp
     src/pause_menu_mouse.cpp
     src/controller_prompt_mouse.cpp
+    src/menu_navigation_mouse.cpp
     src/render_queue_guard.cpp
     src/pin_kickout.cpp
     src/d3d_ring_lock.cpp

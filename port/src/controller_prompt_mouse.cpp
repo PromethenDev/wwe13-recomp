@@ -1,6 +1,7 @@
 #include "generated/default/wwe13_init.h"
 
 #include "controller_prompt_mouse.h"
+#include "menu_navigation_mouse.h"
 
 #include <algorithm>
 #include <bit>
@@ -112,6 +113,8 @@ struct DrawnLine {
   bool read_labels;
   bool read_press_label;
   bool title_start;
+  int dialog_choice;
+  std::optional<Bounds> choice_bounds;
   std::optional<Bounds> press_label;
 
   void FinishPrompt() {
@@ -120,6 +123,14 @@ struct DrawnLine {
   }
 
   void Glyph(uint32_t code, Bounds bounds) {
+    if (dialog_choice >= 0) {
+      if (!choice_bounds) choice_bounds = bounds;
+      choice_bounds->left = std::min(choice_bounds->left, bounds.left);
+      choice_bounds->top = std::min(choice_bounds->top, bounds.top);
+      choice_bounds->right = std::max(choice_bounds->right, bounds.right);
+      choice_bounds->bottom = std::max(choice_bounds->bottom, bounds.bottom);
+      return;
+    }
     if (title_start && current.input == Input::kNone) {
       current = {bounds, Input::kStart, text_id};
     }
@@ -166,6 +177,8 @@ Frame g_pending_frame;
 Frame g_visible_frame;
 Clock::time_point g_presented{};
 std::deque<Click> g_clicks;
+Input g_navigation_input = Input::kNone;
+Clock::time_point g_navigation_time{};
 Input g_held = Input::kNone;
 Clock::time_point g_release_at{};
 Clock::time_point g_ready_at{};
@@ -238,7 +251,12 @@ Input ReadControllerPromptInput(Clock::time_point now) {
     g_release_at = now + kButtonHold;
     return g_held;
   }
-  return Input::kNone;
+  const Input navigation = std::exchange(g_navigation_input, Input::kNone);
+  if (now - g_navigation_time <= kFrameLifetime && navigation != Input::kNone) {
+    g_held = navigation;
+    g_release_at = now + kButtonHold;
+  }
+  return g_held;
 }
 
 void ApplyInput(uint8_t* pad, Input input) {
@@ -272,6 +290,7 @@ bool Wwe13ClickControllerPrompt(double x, double y) {
   if (now - g_presented > kFrameLifetime) return false;
   const auto* prompt = g_visible_frame.PromptAt(x, y);
   if (!prompt) return false;
+  g_navigation_input = Input::kNone;
   if (g_clicks.size() < kMaxClicks)
     g_clicks.push_back({prompt->input, prompt->text_id, x, y, now});
   return true;
@@ -280,11 +299,24 @@ bool Wwe13ClickControllerPrompt(double x, double y) {
 void Wwe13ClearControllerPromptClick() {
   std::lock_guard lock(g_mutex);
   g_clicks.clear();
+  g_navigation_input = Input::kNone;
   g_held = Input::kNone;
   g_ready_at = {};
   g_presented = {};
   g_pending_frame.prompts.clear();
   g_visible_frame.prompts.clear();
+}
+
+bool Wwe13TryMenuMouseButton(uint16_t button) {
+  std::lock_guard lock(g_mutex);
+  const auto now = Clock::now();
+  if (g_held != Input::kNone || !g_clicks.empty() || now < g_ready_at ||
+      (g_navigation_input != Input::kNone && now - g_navigation_time <= kFrameLifetime)) {
+    return false;
+  }
+  g_navigation_input = static_cast<Input>(button);
+  g_navigation_time = now;
+  return true;
 }
 
 void Wwe13ApplyControllerPromptInput(uint8_t* gamepad) {
@@ -301,20 +333,28 @@ void Wwe13PublishControllerPrompts() {
 }
 
 extern "C" REX_FUNC(sub_82AB9CF8) {
-  const auto kind = REXCVAR_GET(wwe13_pause_menu_mouse)
-                        ? GetLineKind(base, ctx.r4.u32, ctx.r5.u32)
-                        : LineKind{};
-  if (!kind.has_button && !kind.title_start) {
+  if (!REXCVAR_GET(wwe13_pause_menu_mouse)) {
+    __imp__sub_82AB9CF8(ctx, base);
+    return;
+  }
+  const auto kind = GetLineKind(base, ctx.r4.u32, ctx.r5.u32);
+  const int dialog_choice = Wwe13DialogChoiceForText(base, kind.text_id);
+  if (!kind.has_button && !kind.title_start && dialog_choice < 0) {
     __imp__sub_82AB9CF8(ctx, base);
     return;
   }
   DrawnLine line{.text_id = kind.text_id,
                  .read_labels = kind.starts_with_icon || kind.title_start,
                  .read_press_label = kind.press_prompt,
-                 .title_start = kind.title_start};
+                 .title_start = kind.title_start,
+                 .dialog_choice = dialog_choice};
   DrawnLine* previous = std::exchange(g_drawing, &line);
   __imp__sub_82AB9CF8(ctx, base);
   g_drawing = previous;
+  if (line.choice_bounds) {
+    const auto& b = *line.choice_bounds;
+    Wwe13ObserveDialogChoice(base, dialog_choice, b.left, b.top, b.right, b.bottom);
+  }
   line.FinishPrompt();
   if (line.prompts.empty()) return;
   std::lock_guard lock(g_mutex);
