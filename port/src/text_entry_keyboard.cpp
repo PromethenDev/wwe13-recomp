@@ -18,6 +18,8 @@
 
 #include "generated/default/wwe13_init.h"
 
+#include "controller_prompt_mouse.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -276,8 +278,9 @@ extern "C" REX_FUNC(sub_82367798) {
 extern "C" REX_FUNC(sub_82B77A68) {
   const uint32_t user = ctx.r3.u32, state = ctx.r4.u32;
   __imp__sub_82B77A68(ctx, base);
-  if (user != 0 || !state || !REXCVAR_GET(wwe13_keyboard_typing)) return;
-  if (const uint16_t button = NextButton(base)) {
+  if (user != 0 || !state) return;
+  Wwe13ApplyControllerPromptInput(base + state + 4);
+  if (const uint16_t button = REXCVAR_GET(wwe13_keyboard_typing) ? NextButton(base) : 0) {
     uint16_t buttons;
     std::memcpy(&buttons, base + state + 4, 2);
     buttons = __builtin_bswap16(uint16_t(__builtin_bswap16(buttons) | button));
