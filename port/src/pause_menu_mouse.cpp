@@ -1,5 +1,7 @@
 #include "generated/default/wwe13_init.h"
 
+#include "controller_prompt_mouse.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -18,7 +20,7 @@ REXCVAR_DECLARE(bool, present_letterbox);
 #endif
 
 REXCVAR_DEFINE_BOOL(wwe13_pause_menu_mouse, false, "WWE13",
-                    "Experimental mouse navigation for the in-match pause menu");
+                    "Experimental mouse navigation for pause menus and visible controller prompts");
 
 REX_EXTERN(__imp__sub_8232C318);  // Draw the pause menu.
 REX_EXTERN(sub_8232B7D0);         // Select a row and update its highlight.
@@ -56,6 +58,13 @@ struct PointerEvent {
   Clock::time_point time;
 };
 
+struct Point {
+  double x;
+  double y;
+};
+
+std::optional<Point> ToCanvas(const PointerEvent& event);
+
 // Input events arrive on the window thread and the menu is drawn on the guest thread.
 class MouseListener final : public rex::ui::WindowListener, public rex::ui::WindowInputListener {
  public:
@@ -84,6 +93,7 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
 
  private:
   void Clear() {
+    Wwe13ClearControllerPromptClick();
     std::lock_guard lock(mutex_);
     menu_ = 0;
     pending_.reset();
@@ -95,8 +105,18 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
     auto* window = event.target();
     if (!window->HasFocus()) return;
 
-    std::lock_guard lock(mutex_);
     const auto now = Clock::now();
+    const PointerEvent pointer{action, event.x(), event.y(), window->GetActualPhysicalWidth(),
+                               window->GetActualPhysicalHeight(), now};
+    if (action == Action::kConfirm) {
+      const auto point = ToCanvas(pointer);
+      if (point && Wwe13ClickControllerPrompt(point->x, point->y)) {
+        event.set_handled(true);
+        return;
+      }
+    }
+
+    std::lock_guard lock(mutex_);
     const auto position = std::pair{event.x(), event.y()};
     const bool moved = last_position_ != position;
     last_position_ = position;
@@ -105,8 +125,7 @@ class MouseListener final : public rex::ui::WindowListener, public rex::ui::Wind
       return;
     }
 
-    pending_ = PointerEvent{action, event.x(), event.y(), window->GetActualPhysicalWidth(),
-                            window->GetActualPhysicalHeight(), now};
+    pending_ = pointer;
   }
 
   std::mutex mutex_;
@@ -129,11 +148,6 @@ bool InRootMenu(const uint8_t* base, uint32_t menu) {
          LoadWord(base, menu + kVisibleOffset) == 1 && LoadWord(base, menu + kPageOffset) == 0 &&
          LoadWord(base, menu + kTransitionOffset) == 0;
 }
-
-struct Point {
-  double x;
-  double y;
-};
 
 std::optional<Point> ToCanvas(const PointerEvent& event) {
   if (!event.width || !event.height) return std::nullopt;
